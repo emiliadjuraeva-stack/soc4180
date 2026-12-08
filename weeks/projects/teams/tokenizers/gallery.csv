@@ -1,0 +1,13 @@
+seed,who,shape,T_s,rms_mm,worst_mm,fell,seed_mode
+0,twin,star,3.0,7.36,13.07,0,first
+0,learned,star,3.0,1.88,3.83,0,first
+0,twin,infinity,3.0,5.79,10.0,0,first
+0,learned,infinity,3.0,1.4,2.44,0,first
+1,twin,star,3.0,7.36,13.07,0,first
+1,learned,star,3.0,1.76,3.24,0,first
+1,twin,infinity,3.0,5.79,10.0,0,first
+1,learned,infinity,3.0,1.31,2.4,0,first
+2,twin,star,3.0,7.36,13.07,0,first
+2,learned,star,3.0,1.75,3.56,0,first
+2,twin,infinity,3.0,5.79,10.0,0,first
+2,learned,infinity,3.0,1.21,2.2,0,first

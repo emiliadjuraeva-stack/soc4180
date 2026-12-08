@@ -70,7 +70,10 @@ HAND, N_WAY, T_TRAIN = "right", 48, 3.0
 CENTRE = np.array([0.32, -0.16, 1.00])      # robot frame: 32 cm ahead, in front of the right shoulder, chest height
 RADIUS = 0.08
 SIGMA, LR, BOUND, N_PARAM = 0.3, 0.3, 1.0, 5
-SHAPES = ("circle", "heart", "square")
+BERET_LIFT = 0.015   # metres between the top of the head and the middle of the beret
+SHAPES = ("circle", "heart", "square")      # the shapes of the pre-registered experiment: do not change
+EXTRA_SHAPES = ("star", "infinity")          # two more unseen shapes, only for p18_gallery.py and --replay
+ALL_SHAPES = SHAPES + EXTRA_SHAPES
 
 
 def shape(name, phi):
@@ -85,6 +88,11 @@ def shape(name, phi):
         c, s = math.cos(phi), math.sin(phi)
         k = (abs(c) ** 6 + abs(s) ** 6) ** (-1 / 6)
         return RADIUS * c * k * 0.9, RADIUS * s * k * 0.9
+    if name == "star":                                        # a smooth five-petal star: radius 0.72..1.0 of the circle's
+        r = RADIUS * (0.72 + 0.28 * math.cos(5 * phi))
+        return r * math.cos(phi), r * math.sin(phi)
+    if name == "infinity":                                    # a figure eight lying down, crossing itself in the centre
+        return RADIUS * math.cos(phi), RADIUS * 0.5 * math.sin(2 * phi)
     raise ValueError(name)
 
 
@@ -228,7 +236,12 @@ def main(argv=None) -> int:
                     help="how the IK poses of the shape are computed (use --dir and --out with new names for 'first')")
     ap.add_argument("--replay", type=int, metavar="SEED")
     ap.add_argument("--twin", action="store_true", help="with --replay: the untrained twin")
-    ap.add_argument("--shape", default="circle", choices=SHAPES, help="with --replay")
+    ap.add_argument("--magnify", type=float, default=1.0,
+                    help="with --replay: draw the ink's distance from the ideal shape this many times larger, so a few mm are visible "
+                         "(the arm itself is not changed); say so when you show it")
+    ap.add_argument("--compare", action="store_true",
+                    help="with --replay: for every shape, the untrained twin first (orange), then the learned drawing (green) over it")
+    ap.add_argument("--shape", default="circle", choices=ALL_SHAPES + ("all",), help="with --replay; all = every shape in turn")
     ap.add_argument("--plot", metavar="PREFIX", help="save PNGs of ideal / twin / learned traces for each seed")
     args = ap.parse_args(argv)
     os.environ["P18_SEED_MODE"] = args.seed_mode          # before any worker process starts
@@ -239,7 +252,7 @@ def main(argv=None) -> int:
     if args.replay is not None:
         st = json.loads((d / f"learned_seed{args.replay}.json").read_text(encoding="utf-8"))
         return show(np.zeros(N_PARAM) if args.twin else np.array(st["best"]), args.shape,
-                    "untrained twin" if args.twin else f"learned, seed {args.replay}")
+                    "untrained twin" if args.twin else f"learned, seed {args.replay}", compare=args.compare, magnify=args.magnify)
 
     print(f"QUESTION   {QUESTION}\nPREDICTION {PREDICTION}\n")
     thetas, unfinished = {}, False
@@ -331,8 +344,79 @@ def _dot(scn, pos, rgba, radius=0.004):
     scn.ngeom += 1
 
 
-def show(theta, name, label) -> int:
-    """Run the drawing headless, record every frame, then replay it in the viewer (the template's method)."""
+def _box(scn, centre, mat, half, rgba):
+    """Add one box (the canvas) to the viewer's user scene. Purely visual: no physics."""
+    import mujoco
+
+    if scn.ngeom >= scn.maxgeom:
+        return
+    mujoco.mjv_initGeom(scn.geoms[scn.ngeom], mujoco.mjtGeom.mjGEOM_BOX, np.array(half, float),
+                        np.asarray(centre, float), np.asarray(mat, float).flatten(), np.array(rgba, dtype=np.float32))
+    scn.ngeom += 1
+
+
+def _find_head_geoms(model):
+    """The head is usually a mesh called head_link inside the torso body, not a body of its own: look at geoms."""
+    import mujoco
+
+    found = []
+    for gi in range(model.ngeom):
+        names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gi) or ""]
+        if model.geom_type[gi] == mujoco.mjtGeom.mjGEOM_MESH and model.geom_dataid[gi] >= 0:
+            names.append(mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, model.geom_dataid[gi]) or "")
+        if any("head" in n.lower() for n in names):
+            found.append((gi, [n for n in names if n][-1] if any(names) else str(gi)))
+    return found
+
+
+def _head_top(model, data, geoms):
+    """(x, y, z of the highest point) of the head geoms, from their bounding boxes in the world frame."""
+    tops, centres = [], []
+    for gi in geoms:
+        R = data.geom_xmat[gi].reshape(3, 3)
+        c = data.geom_xpos[gi] + R @ model.geom_aabb[gi, :3]
+        centres.append(c)
+        tops.append(c[2] + np.abs(R[2]) @ model.geom_aabb[gi, 3:])
+    c = np.mean(centres, axis=0)
+    return np.array([c[0], c[1], max(tops)])
+
+
+def _stick(scn, p0, p1, width, rgba):
+    """A thin rod between two points (the brush). Purely visual: it is not in the physics."""
+    import mujoco
+
+    if scn.ngeom >= scn.maxgeom:
+        return
+    geom = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, np.zeros(3), np.zeros(3), np.zeros(9), np.array(rgba, dtype=np.float32))
+    mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, width, np.asarray(p0, float), np.asarray(p1, float))
+    scn.ngeom += 1
+
+
+def _beret(scn, top):
+    """A flat orange beret with a stem on top of the head. Purely visual: it is not in the physics."""
+    import mujoco
+
+    if scn.ngeom + 2 > scn.maxgeom:
+        return
+    for kind, size, up in ((mujoco.mjtGeom.mjGEOM_ELLIPSOID, [0.115, 0.115, 0.03], BERET_LIFT),
+                           (mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], BERET_LIFT + 0.035)):
+        mujoco.mjv_initGeom(scn.geoms[scn.ngeom], kind, np.array(size, float), np.asarray(top, float) + np.array([0.0, 0.0, up]),
+                            np.eye(3).flatten(), np.array([1.0, 0.54, 0.24, 1.0], dtype=np.float32))
+        scn.ngeom += 1
+
+
+def show(theta, name, label, compare=False, magnify=1.0) -> int:
+    """Record the drawing(s) headless, then replay them in the viewer on a canvas.
+
+    Blue dots = the ideal shape, coloured dots = the ink (green: learned, orange: twin), dark dot = the pen at the palm.
+    The canvas, the pen and the dots are only drawn into the viewer: they are not in the physics, so no number changes.
+    name = "all" draws circle, heart, square, star and infinity one after another.
+    compare = True: every shape is drawn twice, first by the untrained twin (orange), then by the learned theta (green),
+    with the twin's finished line staying on the canvas under the green one.
+    magnify = k: the ink (and the brush tip) is drawn k times farther from the ideal shape than the palm really was.
+    The errors are millimetres on a shape 16 cm wide, so at k = 1 twin and learned look the same; k = 5 makes them visible.
+    """
     import mujoco
     import soc4180
     from soc4180.actions import G1
@@ -341,44 +425,105 @@ def show(theta, name, label) -> int:
         print("the interactive viewer does not work in Colab; use --plot instead")
         return 0
     g1 = G1()
-    frames, marks = [], []      # frames: (sim time, qpos); marks: (frame index, palm position) during the drawing only
-    g1.on_tick = lambda g: frames.append((g.data.time, g.data.qpos.copy()))
-    rms, worst, fell = draw(theta, name, T_TRAIN, g=g1, on_draw=lambda p: marks.append((len(frames), p)))
-    g1.on_tick = None
-    print(f"\n{label}, {name}: RMS error {rms:.1f} mm, worst {worst:.1f} mm, {'FELL' if fell else 'stood'}")
-    print("replaying; blue dots = ideal shape, red dots = where the palm actually went; close the window to stop")
+    orange, green = (1.0, 0.45, 0.1, 1.0), (0.1, 0.65, 0.2, 1.0)
+    if compare:
+        runs = [("untrained twin", np.zeros(N_PARAM), orange), (label, theta, green)]
+    else:
+        runs = [(label, theta, orange if "twin" in label else green)]
+    recs = []
+    for nm in (list(ALL_SHAPES) if name == "all" else [name]):
+        group = []
+        for lbl, th, ink in runs:
+            g1.reset()
+            frames, marks = [], []      # frames: (sim time, qpos, palm); marks: (frame index, palm) during the drawing only
+            g1.on_tick = lambda g, f=frames: f.append((g.data.time, g.data.qpos.copy(), g.palm(HAND).copy()))
+            rms, worst, fell, (_, PP, WW) = draw(th, nm, T_TRAIN, g=g1, record=True,
+                                                 on_draw=lambda p, f=frames, mk=marks: mk.append((len(f), p)))
+            g1.on_tick = None
+            print(f"{lbl}, {nm}: RMS {rms:.1f} mm, worst {worst:.1f} mm, {'FELL' if fell else 'stood'}")
+            ideal = [g1.to_world(CENTRE + np.array([0.0, *shape(nm, ph)])) for ph in np.linspace(0.0, 2 * math.pi, 96, endpoint=False)]
+            mark_idx = [i for i, _ in marks]
+            mag_pts = [WW[j] + magnify * (PP[j] - WW[j]) for j in range(min(len(mark_idx), len(WW)))]   # the ink, error magnified
+            group.append(dict(name=nm, label=lbl, ink=ink, frames=frames, ideal=ideal, ghost=[],
+                              want_at={mi: WW[j] for j, mi in enumerate(mark_idx[:len(WW)])},
+                              trail_pts=mag_pts[::10], trail_at=mark_idx[::10]))
+        if compare:
+            group[1]["ghost"] = group[0]["trail_pts"]           # the twin's finished line stays under the learned one
+        recs += group
 
-    ideal = [g1.to_world(CENTRE + np.array([0.0, *shape(name, ph)]))
-             for ph in np.linspace(0.0, 2 * math.pi, 96, endpoint=False)]
-    trail_pts = [p for _, p in marks][::10]
-    trail_at = [i for i, _ in marks][::10]
+    # the canvas: a thin white board a little behind the plane of the drawing, turned like the robot's frame
+    o = np.asarray(g1.to_world(CENTRE), float)
+    R = np.column_stack([np.asarray(g1.to_world(CENTRE + e), float) - o for e in np.eye(3)])
+    R = R / np.linalg.norm(R, axis=0)
+    ex = R[:, 0]                                   # the robot's forward direction in the world
+    PEN = 0.10 * ex                                # the brush sticks out 10 cm in front of the palm: canvas, ideal and ink are drawn there
+    canvas_c = np.asarray(g1.to_world(CENTRE + np.array([0.015, 0.0, 0.0])), float) + PEN
+
+    head = _find_head_geoms(g1.model)
+    if head:
+        head_ids = [gi for gi, _ in head]
+        print("beret on the head geom(s): " + ", ".join(n for _, n in head))
+        head_top = lambda: _head_top(g1.model, g1.data, head_ids)                      # noqa: E731
+    else:
+        torso = next((i for i in range(g1.model.nbody)
+                      if "torso" in (mujoco.mj_id2name(g1.model, mujoco.mjtObj.mjOBJ_BODY, i) or "")), 1)
+        print("no head geom found: the beret is placed above the torso, check where it sits")
+        head_top = lambda: g1.data.xpos[torso] + np.array([0.0, 0.0, 0.45])            # noqa: E731
+    if magnify != 1.0:
+        print(f"NOTE: the ink's distance from the ideal shape is drawn {magnify:g} times larger than it really was")
+    print("replaying (rotate the view with the mouse); close the window to stop")
     with soc4180.launch_viewer(g1.model, g1.data, passive=True) as viewer:
         has_scn = hasattr(viewer, "user_scn")
         if not has_scn:
-            print("(this viewer has no user scene: the dots are not shown, only the arm)")
+            print("(this viewer has no user scene: no canvas and no dots, only the arm)")
+        try:
+            viewer.cam.lookat[:] = canvas_c
+            viewer.cam.distance = 1.6
+        except Exception:
+            pass
+
+        def scene(rec, i, shown):
+            with viewer.lock():
+                scn = viewer.user_scn
+                scn.ngeom = 0
+                _box(scn, canvas_c, R, [0.004, 0.13, 0.13], (0.97, 0.97, 0.92, 1.0))
+                _beret(scn, head_top())
+                for p in rec["ideal"]:
+                    _dot(scn, np.asarray(p) + PEN, (0.2, 0.5, 1.0, 1.0), 0.003)
+                for p in rec["ghost"]:
+                    _dot(scn, np.asarray(p) + PEN, orange, 0.003)
+                for p in rec["trail_pts"][:shown]:
+                    _dot(scn, np.asarray(p) + PEN, rec["ink"], 0.004)
+                palm = rec["frames"][i][2]                                        # the brush: handle from the fist, bristles in the ink colour
+                w = rec["want_at"].get(i)                                         # the ideal point of this moment, while drawing
+                tip = (palm if w is None else w + magnify * (palm - w)) + PEN
+                _stick(scn, palm - 0.02 * ex, tip, 0.007, (0.55, 0.40, 0.25, 1.0))
+                _stick(scn, tip - 0.03 * ex, tip, 0.0095, rec["ink"])
+
         while viewer.is_running():
-            last_t, last_draw_t, shown = frames[0][0], -1.0, 0
-            for i, (t, q) in enumerate(frames):
-                if not viewer.is_running():
-                    break
-                if t - last_draw_t < 1 / 30:            # ~30 frames per second is enough to watch
-                    continue
-                g1.data.qpos[:] = q
-                mujoco.mj_forward(g1.model, g1.data)
-                if has_scn:
-                    while shown < len(trail_at) and trail_at[shown] <= i:
-                        shown += 1
-                    with viewer.lock():
-                        scn = viewer.user_scn
-                        scn.ngeom = 0
-                        for p in ideal:
-                            _dot(scn, p, (0.2, 0.5, 1.0, 1.0), 0.003)
-                        for p in trail_pts[:shown]:
-                            _dot(scn, p, (1.0, 0.1, 0.1, 1.0), 0.004)
-                viewer.sync()
-                time.sleep(max(0.0, t - last_t))
-                last_t, last_draw_t = t, t
-            time.sleep(1.0)
+            for rec in recs:
+                frames = rec["frames"]
+                print(f"  {rec['name']} ({rec['label']})")
+                last_t, last_draw_t, shown = frames[0][0], -1.0, 0
+                for i, (t, q, _) in enumerate(frames):
+                    if not viewer.is_running():
+                        break
+                    if t - last_draw_t < 1 / 30:            # ~30 frames per second is enough to watch
+                        continue
+                    g1.data.qpos[:] = q
+                    mujoco.mj_forward(g1.model, g1.data)
+                    if has_scn:
+                        while shown < len(rec["trail_at"]) and rec["trail_at"][shown] <= i:
+                            shown += 1
+                        try:
+                            scene(rec, i, shown)
+                        except Exception as exc:               # never let the picture break the replay
+                            print(f"(scene drawing failed: {exc}; continuing with the arm only)")
+                            has_scn = False
+                    viewer.sync()
+                    time.sleep(max(0.0, t - last_t))
+                    last_t, last_draw_t = t, t
+                time.sleep(1.5)
     return 0
 
 if __name__ == "__main__":
