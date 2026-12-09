@@ -13,4 +13,5 @@ from p18_drawing_rl import HERE, main
 
 RUN2 = ["--seed-mode", "first", "--dir", str(HERE / "learned_drawing_fixed"), "--out", str(HERE / "results_fixed.csv")]
 
-raise SystemExit(main(RUN2 + sys.argv[1:]))   # argparse: a later option wins, so the user's options override RUN2
+if __name__ == "__main__":     # needed on Windows: worker processes import this file again and must not rerun the experiment
+    raise SystemExit(main(RUN2 + sys.argv[1:]))   # argparse: a later option wins, so the user's options override RUN2
